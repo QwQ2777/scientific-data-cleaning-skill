@@ -1,0 +1,80 @@
+{
+  "_notice": "SYNTHETIC EXAMPLE ONLY — NOT FORMAL BENCHMARK DATA",
+  "schema_version": "1.0",
+  "table_nature": "published_aggregate",
+  "workorder_authorized_imputation": false,
+  "emit_status_columns": true,
+  "emit_qc_flags_column": true,
+  "encoding_repair": {
+    "strip_bom": true,
+    "strip_nul": true,
+    "repair_mojibake": true,
+    "strip_zero_width": true,
+    "strip_control_chars": true,
+    "normalize_nbsp": true,
+    "normalize_fullwidth": true,
+    "normalize_unicode_nfc": true,
+    "trim_whitespace": true
+  },
+  "column_map": {
+    "StudyID": "study_id",
+    "Group": "group_id",
+    "Batch": "batch_id",
+    "Sample_Date": "sample_date",
+    "N": "sample_n",
+    "Mean_Conc": "mean_conc",
+    "Conc_Unit": "conc_unit",
+    "Min_Conc": "min_conc",
+    "SD_Conc": "sd_conc",
+    "Notes": "notes"
+  },
+  "primary_key": ["study_id", "group_id", "batch_id"],
+  "deduplication": {
+    "normalize_case": true,
+    "collapse_whitespace": true,
+    "conflict_policy": "keep_all_flagged",
+    "tie_breakers": []
+  },
+  "columns": {
+    "study_id": {"dtype": "identifier", "measurement_level": "nominal", "case_normalize": "upper"},
+    "group_id": {"dtype": "string", "measurement_level": "nominal"},
+    "batch_id": {"dtype": "identifier", "measurement_level": "nominal", "case_normalize": "upper"},
+    "sample_date": {"dtype": "date", "measurement_level": "interval"},
+    "sample_n": {
+      "dtype": "int",
+      "measurement_level": "ratio",
+      "imputation_policy": "forbid",
+      "qc_rules": {"non_negative": true, "integer_only": true, "min_valid": 1, "qc_action": "flag_only"}
+    },
+    "mean_conc": {
+      "dtype": "numeric",
+      "measurement_level": "aggregate_summary",
+      "imputation_policy": "forbid",
+      "unit_column": "conc_unit",
+      "target_unit": "mg/L",
+      "update_unit_column": true,
+      "precision_digits": 4,
+      "sentinel_values": ["-999"],
+      "qc_rules": {"non_negative": true, "min_valid": 0, "max_valid": 1000, "qc_action": "flag_only"}
+    },
+    "conc_unit": {"dtype": "string", "measurement_level": "nominal"},
+    "min_conc": {
+      "dtype": "numeric",
+      "measurement_level": "aggregate_summary",
+      "imputation_policy": "forbid",
+      "sentinel_values": ["-999"],
+      "qc_rules": {"non_negative": true, "qc_action": "flag_only"}
+    },
+    "sd_conc": {
+      "dtype": "numeric",
+      "measurement_level": "aggregate_summary",
+      "imputation_policy": "forbid",
+      "sentinel_values": ["-999"],
+      "qc_rules": {"non_negative": true, "qc_action": "flag_only"}
+    },
+    "notes": {"dtype": "string", "measurement_level": "nominal"}
+  },
+  "cross_column_invariants": [
+    {"id": "INV_MIN_LE_MEAN", "type": "order_le", "left": "min_conc", "right": "mean_conc"}
+  ]
+}

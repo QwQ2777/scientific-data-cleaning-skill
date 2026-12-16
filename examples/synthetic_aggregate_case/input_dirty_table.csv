@@ -1,0 +1,13 @@
+﻿StudyID,Group,Batch,Sample_Date,N, Mean_Conc ,Conc_Unit,Min_Conc,SD_Conc,Notes
+S01,Control,B1,2024/03/15,２５,12.5*,mg/L,8.2,1.4,Baseline cohort
+s01 , control ,B1,15-Mar-2024,25,12500,ng/mL,8.2,1.4,Baseline cohort
+S01,Control,B2,2024-03-16,25,12.5,Î¼g/mL,8.1,1.3,Distinct batch B2
+S01,Treated,B1,2024-03-17,30,0.0,mg/L,0,0.0,True zero measured
+S01,Treated,B1,2024-03-17,30,0.0,mg/L,0,0.0,True zero measured
+S02,Control,B1,2024-03-18,20,ND,mg/L,ND,NR,Not detected
+S02,Treated,B1,2024-03-19,20,<0.05,mg/L,<LOD,-999,Censored and sentinel SD
+S03,Control,B1,2024-03-20,18,4.2,mmol/L,3.0,0.5,Incompatible molar unit without MW
+S03,Treated,B1,2024-03-21,18,10.0,mg/L,12.0,−0.8,Min>Mean and negative SD QC fault
+S04,ConflictArm,B1,2024-03-22,15,5.5,mg/L,4.0,0.6,Conflicting record A
+S04,ConflictArm,B1,2024-03-22,15,9.1,mg/L,4.0,0.6,Conflicting record B
+S05,BrokenRow,B1,2024-03-23,10,3.2,mg/L,extra,unexpected,cols,here

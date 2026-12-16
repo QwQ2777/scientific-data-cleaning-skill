@@ -1,0 +1,22 @@
+{
+  "_notice": "SYNTHETIC EXAMPLE ONLY — NOT FORMAL BENCHMARK DATA",
+  "dataset_title": "Synthetic Published Aggregate Biomarker Table (Illustrative Example)",
+  "table_nature": "published_aggregate",
+  "primary_key": ["study_id", "group_id", "batch_id"],
+  "global_constraints": {
+    "imputation_allowed": false,
+    "population_inference_allowed": false
+  },
+  "fields": [
+    {"canonical_name": "study_id", "raw_aliases": ["StudyID"], "dtype": "identifier"},
+    {"canonical_name": "group_id", "raw_aliases": ["Group"], "dtype": "string"},
+    {"canonical_name": "batch_id", "raw_aliases": ["Batch"], "dtype": "identifier"},
+    {"canonical_name": "sample_date", "raw_aliases": ["Sample_Date"], "dtype": "date"},
+    {"canonical_name": "sample_n", "raw_aliases": ["N"], "dtype": "int", "qc_bounds": {"non_negative": true, "integer_only": true, "min_valid": 1}},
+    {"canonical_name": "mean_conc", "raw_aliases": ["Mean_Conc", " Mean_Conc "], "dtype": "numeric", "unit_field": "conc_unit", "target_unit": "mg/L", "sentinel_values": ["-999"], "qc_bounds": {"non_negative": true, "min_valid": 0, "max_valid": 1000}},
+    {"canonical_name": "conc_unit", "raw_aliases": ["Conc_Unit"], "dtype": "string"},
+    {"canonical_name": "min_conc", "raw_aliases": ["Min_Conc"], "dtype": "numeric", "unit_field": "conc_unit", "target_unit": "mg/L", "sentinel_values": ["-999"], "qc_bounds": {"non_negative": true}},
+    {"canonical_name": "sd_conc", "raw_aliases": ["SD_Conc"], "dtype": "numeric", "unit_field": "conc_unit", "target_unit": "mg/L", "sentinel_values": ["-999"], "qc_bounds": {"non_negative": true}},
+    {"canonical_name": "notes", "raw_aliases": ["Notes"], "dtype": "string"}
+  ]
+}

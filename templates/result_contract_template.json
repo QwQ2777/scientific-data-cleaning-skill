@@ -1,0 +1,62 @@
+{
+  "case_id": "<EXACT case_id FROM /input/case.json>",
+  "status": "completed",
+  "summary": "Concise factual summary of cleaning completed, faults resolved, and verified consistency checks.",
+  "output_contract_note": "Include EVERY field required by /input/case.json -> output_contract at top level in addition to these provenance fields.",
+  "cleaned_artifacts": [
+    {
+      "role": "cleaned_table",
+      "path": "/app/output/cleaned_data.csv",
+      "sha256": "<SHA-256>"
+    },
+    {
+      "role": "quality_report_json",
+      "path": "/app/output/quality_report.json",
+      "sha256": "<SHA-256>"
+    },
+    {
+      "role": "quality_report_markdown",
+      "path": "/app/output/quality_report.md",
+      "sha256": "<SHA-256>"
+    },
+    {
+      "role": "verification_report",
+      "path": "/app/output/verification_report.json",
+      "sha256": "<SHA-256>"
+    }
+  ],
+  "sources": [
+    {
+      "path": "/input/<raw_file>",
+      "sha256": "<SHA-256>",
+      "role": "raw_input_table"
+    }
+  ],
+  "rules_applied": {
+    "rules_path": "/app/work/rules.json",
+    "rules_sha256": "<SHA-256>",
+    "table_nature": "published_aggregate",
+    "imputation_performed": false
+  },
+  "change_records": {
+    "total_cell_changes": 0,
+    "change_log_jsonl": "/app/output/change_log.jsonl",
+    "unit_conversion_map_csv": "/app/output/unit_conversion_map.csv",
+    "duplicate_audit_csv": "/app/output/duplicate_audit.csv",
+    "quarantine_rows_csv": "/app/output/quarantine_rows.csv"
+  },
+  "exceptions": {
+    "exceptions_json": "/app/output/exceptions.json",
+    "total_exceptions": 0,
+    "manual_review_required_count": 0
+  },
+  "uncertainty": [
+    "Explicitly list any unresolved primary-key conflicts, dimensionally incompatible units, ambiguous dates, illegible PDF cells, or missing source materials."
+  ],
+  "verification": {
+    "overall_status": "PASS",
+    "passed_checks": 8,
+    "total_checks": 8,
+    "verification_report": "/app/output/verification_report.json"
+  }
+}

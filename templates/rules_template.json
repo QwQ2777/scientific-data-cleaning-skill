@@ -1,0 +1,113 @@
+{
+  "schema_version": "1.0",
+  "description": "Declarative rule configuration for scripts/cleaning_engine.py. Populate strictly from the case's data dictionary, per-metric unit/QC rules, and cleaning workorder.",
+  "table_nature": "published_aggregate",
+  "workorder_authorized_imputation": false,
+  "emit_status_columns": true,
+  "emit_qc_flags_column": true,
+  "encoding_repair": {
+    "source_encoding": null,
+    "delimiter": null,
+    "skip_preamble_lines": 0,
+    "skip_footer_lines": 0,
+    "strip_bom": true,
+    "strip_nul": true,
+    "repair_mojibake": true,
+    "strip_zero_width": true,
+    "strip_control_chars": true,
+    "normalize_nbsp": true,
+    "normalize_fullwidth": true,
+    "normalize_unicode_nfc": true,
+    "trim_whitespace": true
+  },
+  "column_map": {
+    "RAW_HEADER_EXAMPLE": "canonical_header_example"
+  },
+  "primary_key": [
+    "study_id",
+    "cohort_arm",
+    "timepoint"
+  ],
+  "deduplication": {
+    "normalize_case": true,
+    "collapse_whitespace": true,
+    "normalize_separators": false,
+    "conflict_policy": "keep_all_flagged",
+    "tie_breakers": []
+  },
+  "custom_unit_conversions": {
+    "_comment": "Only add custom conversions (e.g., mg/L -> mmol/L) when exact molecular weight or factor is explicitly supplied by the dictionary/workorder.",
+    "example_unit_a->example_unit_b": {
+      "factor": "1.0",
+      "offset": "0",
+      "formula": "x * 1.0"
+    }
+  },
+  "columns": {
+    "study_id": {
+      "dtype": "identifier",
+      "measurement_level": "nominal",
+      "rule_id": "R_ID_STUDY"
+    },
+    "sample_date": {
+      "dtype": "date",
+      "measurement_level": "interval",
+      "date_format_hint": null,
+      "allow_excel_serial": false,
+      "rule_id": "R_DATE_SAMPLE"
+    },
+    "biomarker_mean": {
+      "dtype": "numeric",
+      "measurement_level": "aggregate_summary",
+      "imputation_policy": "forbid",
+      "unit_column": "biomarker_unit",
+      "target_unit": "mg/L",
+      "update_unit_column": true,
+      "precision_digits": 4,
+      "extract_footnotes": true,
+      "extract_qualifiers": true,
+      "extract_inline_unit": true,
+      "keep_censored_bound_in_value": false,
+      "decimal_comma": false,
+      "missing_tokens": {
+        "nd": "not_detected",
+        "<lod": "below_lod",
+        "nr": "missing_entry"
+      },
+      "sentinel_values": [
+        "-999"
+      ],
+      "qc_rules": {
+        "rule_id": "R_QC_BIOMARKER",
+        "non_negative": true,
+        "min_valid": 0,
+        "max_valid": 10000,
+        "qc_action": "flag_only"
+      },
+      "recommended_chart_role": "numeric_metric_with_error_bar_or_dot"
+    }
+  },
+  "cross_column_invariants": [
+    {
+      "id": "INV_MIN_LE_MEAN",
+      "type": "order_le",
+      "left": "biomarker_min",
+      "right": "biomarker_mean"
+    },
+    {
+      "id": "INV_MEAN_LE_MAX",
+      "type": "order_le",
+      "left": "biomarker_mean",
+      "right": "biomarker_max"
+    },
+    {
+      "id": "INV_SE_SD_N",
+      "type": "se_sd_n_check",
+      "se": "biomarker_se",
+      "sd": "biomarker_sd",
+      "n": "sample_n",
+      "relative_tolerance": 0.05
+    }
+  ],
+  "explicit_cell_repairs": []
+}

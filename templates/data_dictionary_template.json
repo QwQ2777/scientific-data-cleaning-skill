@@ -1,0 +1,79 @@
+{
+  "schema_version": "1.0",
+  "dataset_title": "<Published Table / Study Dataset Title>",
+  "table_nature": "published_aggregate",
+  "primary_key": [
+    "study_id",
+    "group_id",
+    "metric_name"
+  ],
+  "global_constraints": {
+    "imputation_allowed": false,
+    "population_inference_allowed": false,
+    "missingness_semantics": {
+      "true_zero": "Measured numeric zero (0 / 0.0); distinct from ND and missing.",
+      "not_detected": "Measured below instrument detection; represented by ND / n.d.",
+      "below_lod": "Explicitly below limit of detection (<LOD / BDL).",
+      "below_loq": "Explicitly below limit of quantification (<LOQ / BLQ).",
+      "missing_entry": "Not reported or blank cell (NA / NR / — / empty).",
+      "not_applicable": "Structurally inapplicable for this cohort or assay.",
+      "invalid_sentinel": "Out-of-band numeric code explicitly declared as missing (e.g., -999)."
+    }
+  },
+  "fields": [
+    {
+      "canonical_name": "study_id",
+      "raw_aliases": ["StudyID", "study", "STUDY_ID"],
+      "dtype": "identifier",
+      "measurement_level": "nominal",
+      "nullable": false,
+      "description": "Unique identifier of the published study or sub-table."
+    },
+    {
+      "canonical_name": "group_id",
+      "raw_aliases": ["Group", "Cohort", "Arm"],
+      "dtype": "string",
+      "measurement_level": "nominal",
+      "nullable": false,
+      "description": "Experimental condition, cohort, or treatment arm."
+    },
+    {
+      "canonical_name": "sample_n",
+      "raw_aliases": ["N", "n", "sample_size"],
+      "dtype": "int",
+      "measurement_level": "ratio",
+      "nullable": true,
+      "qc_bounds": {"non_negative": true, "integer_only": true, "min_valid": 1},
+      "description": "Reported group sample size in the published aggregate table."
+    },
+    {
+      "canonical_name": "mean_value",
+      "raw_aliases": ["Mean", "Avg", "mean_conc"],
+      "dtype": "numeric",
+      "measurement_level": "aggregate_summary",
+      "target_unit": "mg/L",
+      "unit_field": "unit",
+      "sentinel_values": ["-999"],
+      "qc_bounds": {"non_negative": true, "min_valid": 0, "max_valid": 10000},
+      "description": "Published group mean measurement standardized to target unit."
+    },
+    {
+      "canonical_name": "sd_value",
+      "raw_aliases": ["SD", "StdDev", "sd"],
+      "dtype": "numeric",
+      "measurement_level": "aggregate_summary",
+      "target_unit": "mg/L",
+      "unit_field": "unit",
+      "qc_bounds": {"non_negative": true, "min_valid": 0},
+      "description": "Published group standard deviation; must be non-negative."
+    },
+    {
+      "canonical_name": "unit",
+      "raw_aliases": ["Unit", "Units", "meas_unit"],
+      "dtype": "string",
+      "measurement_level": "nominal",
+      "nullable": true,
+      "description": "Measurement unit associated with mean_value and sd_value."
+    }
+  ]
+}
