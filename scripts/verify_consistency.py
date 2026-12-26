@@ -62,7 +62,7 @@ def check_contract_keys(result_obj: Dict[str, Any], output_contract: Any) -> Lis
             if isinstance(k, str) and k not in result_obj:
                 missing.append(k)
     elif isinstance(output_contract, dict):
-        req = output_contract.get("required")
+        req = output_contract.get("required") or output_contract.get("required_fields")
         if isinstance(req, list):
             for k in req:
                 if isinstance(k, str) and k not in result_obj:
@@ -79,7 +79,7 @@ def check_contract_keys(result_obj: Dict[str, Any], output_contract: Any) -> Lis
                     missing.append(item["name"])
         else:
             # Treat top-level keys of output_contract (excluding metadata keys) as required fields
-            meta_keys = {"schema_version", "description", "notes", "format", "type"}
+            meta_keys = {"schema_version", "description", "notes", "format", "type", "required_files", "files"}
             for k in output_contract.keys():
                 if k not in meta_keys and k not in result_obj:
                     missing.append(k)
@@ -364,12 +364,17 @@ def verify_all(
         i7_issues.append(f"result.json not found at {result_json_path}")
 
     # Verify all manifest output paths exist
-    for k, p_str in manifest.get("outputs", {}).items():
-        if k.endswith("_sha256"):
+    for k, p_val in manifest.get("outputs", {}).items():
+        if k.endswith("_sha256") or p_val is None:
             continue
-        p = Path(p_str)
-        if not p.exists():
-            i7_issues.append(f"Manifest output '{k}' does not exist on disk: {p}")
+        if isinstance(p_val, list):
+            for item_p in p_val:
+                if item_p and not Path(item_p).exists():
+                    i7_issues.append(f"Manifest output '{k}' item does not exist on disk: {item_p}")
+        else:
+            p = Path(str(p_val))
+            if not p.exists():
+                i7_issues.append(f"Manifest output '{k}' does not exist on disk: {p}")
 
     checks["I7_output_contract_and_artifacts"] = {
         "status": "PASS" if not i7_issues else "FAIL",

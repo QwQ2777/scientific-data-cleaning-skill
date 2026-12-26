@@ -22,16 +22,20 @@ import hashlib
 import io
 import json
 import math
+import os
 import re
+import sqlite3
 import sys
 import unicodedata
+import xml.etree.ElementTree as ET
+import zipfile
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-ENGINE_VERSION = "1.0.0"
+ENGINE_VERSION = "2.0.0"
 
 # Exact Decimal unit registry: dimension -> canonical_unit -> factor to base SI unit
 UNIT_DIMENSIONS: Dict[str, Dict[str, Decimal]] = {
@@ -701,8 +705,333 @@ def parse_date_column(
     return results, col_warning
 
 
+def normalize_rules(raw_rules: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize common declarative rule aliases into canonical engine schema."""
+    rules = json.loads(json.dumps(raw_rules))
+
+    if "column_map" not in rules:
+        for alias in ("header_map", "rename_columns", "column_mapping"):
+            if isinstance(rules.get(alias), dict):
+                rules["column_map"] = rules[alias]
+                break
+
+    if "primary_key" not in rules:
+        for alias in ("primary_keys", "key_columns", "pk"):
+            val = rules.get(alias)
+            if isinstance(val, list):
+                rules["primary_key"] = [str(x) for x in val]
+                break
+            elif isinstance(val, str) and val.strip():
+                rules["primary_key"] = [val.strip()]
+                break
+    elif isinstance(rules.get("primary_key"), str):
+        rules["primary_key"] = [rules["primary_key"]] if rules["primary_key"].strip() else []
+
+    raw_cols = rules.get("columns")
+    if raw_cols is None:
+        for alias in ("column_rules", "fields", "schema", "variables", "metrics"):
+            if rules.get(alias) is not None:
+                raw_cols = rules[alias]
+                break
+
+    norm_cols: Dict[str, Dict[str, Any]] = {}
+    if isinstance(raw_cols, list):
+        for item in raw_cols:
+            if isinstance(item, dict):
+                cname = item.get("name") or item.get("column") or item.get("canonical_name") or item.get("field")
+                if cname:
+                    norm_cols[str(cname)] = dict(item)
+    elif isinstance(raw_cols, dict):
+        for k, v in raw_cols.items():
+            if isinstance(v, dict):
+                norm_cols[str(k)] = dict(v)
+
+    dtype_aliases = {
+        "number": "numeric",
+        "double": "numeric",
+        "decimal": "numeric",
+        "continuous": "numeric",
+        "real": "numeric",
+        "integer": "int",
+        "count": "int",
+        "id": "identifier",
+        "key": "identifier",
+        "str": "string",
+        "categorical": "string",
+        "category": "string",
+        "varchar": "string",
+        "datetime": "date",
+        "timestamp": "date",
+    }
+
+    for cname, cfg in norm_cols.items():
+        if "dtype" not in cfg:
+            for alias in ("type", "data_type"):
+                if cfg.get(alias):
+                    cfg["dtype"] = cfg[alias]
+                    break
+        if "dtype" in cfg and isinstance(cfg["dtype"], str):
+            low_dt = cfg["dtype"].strip().lower()
+            cfg["dtype"] = dtype_aliases.get(low_dt, low_dt)
+
+        for src_k, dst_k in (
+            ("unit_col", "unit_column"),
+            ("standard_unit", "target_unit"),
+            ("canonical_unit", "target_unit"),
+            ("to_unit", "target_unit"),
+            ("decimals", "precision_digits"),
+            ("round_digits", "precision_digits"),
+            ("sentinels", "sentinel_values"),
+            ("imputation", "imputation_policy"),
+        ):
+            if dst_k not in cfg and cfg.get(src_k) is not None:
+                cfg[dst_k] = cfg[src_k]
+
+        qc = dict(cfg.get("qc_rules") or {})
+        for src_q, dst_q in (
+            ("min", "min_valid"),
+            ("lower_bound", "min_valid"),
+            ("min_valid", "min_valid"),
+            ("max", "max_valid"),
+            ("upper_bound", "max_valid"),
+            ("max_valid", "max_valid"),
+            ("non_negative", "non_negative"),
+            ("integer_only", "integer_only"),
+            ("qc_action", "qc_action"),
+        ):
+            if dst_q not in qc and cfg.get(src_q) is not None:
+                qc[dst_q] = cfg[src_q]
+        if qc:
+            cfg["qc_rules"] = qc
+
+    rules["columns"] = norm_cols
+    return rules
+
+
+def _col_letters_to_idx(cell_ref: str) -> Optional[int]:
+    m = re.match(r"^([A-Za-z]+)", cell_ref or "")
+    if not m:
+        return None
+    idx = 0
+    for ch in m.group(1).upper():
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx - 1
+
+
+def _read_xlsx_table(input_path: Path, file_sha256: str, sheet_name: Optional[str]) -> Dict[str, Any]:
+    rows_matrix: List[List[str]] = []
+    chosen_sheet = sheet_name or ""
+    loaded_via = "stdlib_xml"
+
+    try:
+        import openpyxl  # type: ignore
+
+        wb = openpyxl.load_workbook(input_path, read_only=True, data_only=True)
+        target_sh = sheet_name if (sheet_name and sheet_name in wb.sheetnames) else wb.sheetnames[0]
+        chosen_sheet = target_sh
+        ws = wb[target_sh]
+        for row in ws.iter_rows(values_only=True):
+            rows_matrix.append(["" if v is None else str(v) for v in row])
+        wb.close()
+        loaded_via = "openpyxl"
+    except Exception:
+        with zipfile.ZipFile(input_path, "r") as zf:
+            names = zf.namelist()
+            shared_strings: List[str] = []
+            if "xl/sharedStrings.xml" in names:
+                root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                for si in root.iter():
+                    if si.tag.endswith("}si") or si.tag == "si":
+                        texts = [t.text or "" for t in si.iter() if t.tag.endswith("}t") or t.tag == "t"]
+                        shared_strings.append("".join(texts))
+            sheet_map: Dict[str, str] = {}
+            if "xl/workbook.xml" in names:
+                wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+                s_idx = 1
+                for el in wb_root.iter():
+                    if el.tag.endswith("}sheet") or el.tag == "sheet":
+                        sheet_map[el.attrib.get("name", f"Sheet{s_idx}")] = f"xl/worksheets/sheet{s_idx}.xml"
+                        s_idx += 1
+            sheet_files = sorted(n for n in names if re.match(r"xl/worksheets/sheet\d+\.xml$", n))
+            if not sheet_files:
+                return {
+                    "file_sha256": file_sha256,
+                    "encoding_used": "xlsx-empty",
+                    "headers_raw": [],
+                    "rows": [],
+                    "blank_rows": [],
+                    "ragged_rows": [],
+                    "empty_input": True,
+                }
+            target_xml = sheet_map.get(sheet_name or "", sheet_files[0])
+            if target_xml not in names:
+                target_xml = sheet_files[0]
+            chosen_sheet = sheet_name or next((k for k, v in sheet_map.items() if v == target_xml), target_xml)
+            root = ET.fromstring(zf.read(target_xml))
+            for row_el in root.iter():
+                if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
+                    continue
+                vals_by_idx: Dict[int, str] = {}
+                next_idx = 0
+                for c_el in row_el:
+                    if not (c_el.tag.endswith("}c") or c_el.tag == "c"):
+                        continue
+                    c_idx = _col_letters_to_idx(c_el.attrib.get("r", ""))
+                    if c_idx is None:
+                        c_idx = next_idx
+                    next_idx = c_idx + 1
+                    t_attr = c_el.attrib.get("t", "")
+                    v_el = next((ch for ch in c_el if ch.tag.endswith("}v") or ch.tag == "v"), None)
+                    is_el = next((ch for ch in c_el if ch.tag.endswith("}is") or ch.tag == "is"), None)
+                    if t_attr == "s" and v_el is not None and v_el.text and v_el.text.isdigit():
+                        idx = int(v_el.text)
+                        val = shared_strings[idx] if idx < len(shared_strings) else v_el.text
+                    elif t_attr == "inlineStr" and is_el is not None:
+                        val = "".join(x.text or "" for x in is_el.iter() if x.tag.endswith("}t") or x.tag == "t")
+                    elif v_el is not None:
+                        val = v_el.text or ""
+                    else:
+                        val = ""
+                    vals_by_idx[c_idx] = val
+                if vals_by_idx:
+                    max_col = max(vals_by_idx.keys())
+                    rows_matrix.append([vals_by_idx.get(i, "") for i in range(max_col + 1)])
+                else:
+                    rows_matrix.append([])
+
+    while rows_matrix and all(str(c).strip() == "" for c in rows_matrix[-1]):
+        rows_matrix.pop()
+    if not rows_matrix or not any(any(str(c).strip() != "" for c in r) for r in rows_matrix):
+        return {
+            "file_sha256": file_sha256,
+            "encoding_used": f"xlsx:{loaded_via}:{chosen_sheet}",
+            "headers_raw": [],
+            "rows": [],
+            "blank_rows": [],
+            "ragged_rows": [],
+            "empty_input": True,
+        }
+
+    # Find first non-empty row as header
+    header_idx = next(i for i, r in enumerate(rows_matrix) if any(str(c).strip() != "" for c in r))
+    headers_raw = [str(c) for c in rows_matrix[header_idx]]
+    while headers_raw and headers_raw[-1].strip() == "":
+        headers_raw.pop()
+    expected_len = len(headers_raw)
+
+    rows_out: List[Dict[str, Any]] = []
+    blank_rows: List[int] = []
+    ragged_rows: List[Dict[str, Any]] = []
+    for idx, r_vals in enumerate(rows_matrix[header_idx + 1 :], start=header_idx + 2):
+        padded = [str(r_vals[i]) if i < len(r_vals) else "" for i in range(max(expected_len, len(r_vals)))]
+        if all(c.strip() == "" for c in padded):
+            blank_rows.append(idx)
+            continue
+        extra_non_empty = [c for c in padded[expected_len:] if c.strip() != ""]
+        if extra_non_empty:
+            ragged_rows.append({
+                "source_row_1based": idx,
+                "expected_cols": expected_len,
+                "actual_cols": len(r_vals),
+                "raw_cells": padded,
+            })
+            continue
+        rows_out.append({
+            "source_row_1based": idx,
+            "values": {headers_raw[i]: padded[i] for i in range(expected_len)},
+        })
+
+    return {
+        "file_sha256": file_sha256,
+        "encoding_used": f"xlsx:{loaded_via}:{chosen_sheet}",
+        "headers_raw": headers_raw,
+        "rows": rows_out,
+        "blank_rows": blank_rows,
+        "ragged_rows": ragged_rows,
+        "empty_input": len(rows_out) == 0,
+    }
+
+
+def _read_sqlite_table(input_path: Path, file_sha256: str, rules: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        uri = input_path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+    except Exception:
+        conn = sqlite3.connect(str(input_path))
+
+    try:
+        cur = conn.cursor()
+        explicit_query = rules.get("sqlite_query")
+        target_table = rules.get("sqlite_table")
+        if explicit_query:
+            if not re.match(r"^\s*(?:SELECT|WITH)\b", str(explicit_query), flags=re.IGNORECASE):
+                raise ValueError("sqlite_query must be a read-only SELECT/WITH statement.")
+            cur.execute(str(explicit_query))
+            headers_raw = [d[0] for d in (cur.description or [])]
+            fetched = cur.fetchall()
+            source_label = "sqlite:custom_query"
+        else:
+            tables = [
+                r[0]
+                for r in cur.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                ).fetchall()
+            ]
+            if not tables:
+                return {
+                    "file_sha256": file_sha256,
+                    "encoding_used": "sqlite:empty_db",
+                    "headers_raw": [],
+                    "rows": [],
+                    "blank_rows": [],
+                    "ragged_rows": [],
+                    "empty_input": True,
+                }
+            if not target_table or target_table not in tables:
+                best_t = tables[0]
+                best_score = -1
+                for tname in tables:
+                    qn = '"' + tname.replace('"', '""') + '"'
+                    cnt = cur.execute(f"SELECT COUNT(*) FROM {qn}").fetchone()[0]
+                    ncols = len(cur.execute(f"PRAGMA table_info({qn})").fetchall())
+                    is_meta = any(k in tname.lower() for k in ("meta", "dict", "unit", "schema", "readme", "lookup", "rule"))
+                    sc = (0 if is_meta else 100000) + int(cnt) * max(ncols, 1)
+                    if sc > best_score:
+                        best_score = sc
+                        best_t = tname
+                target_table = best_t
+            q_tbl = '"' + str(target_table).replace('"', '""') + '"'
+            cur.execute(f"SELECT * FROM {q_tbl}")
+            headers_raw = [d[0] for d in (cur.description or [])]
+            fetched = cur.fetchall()
+            source_label = f"sqlite:{target_table}"
+
+        rows_out: List[Dict[str, Any]] = []
+        blank_rows: List[int] = []
+        for idx, rec in enumerate(fetched, start=1):
+            str_vals = ["" if v is None else str(v) for v in rec]
+            if all(c.strip() == "" for c in str_vals):
+                blank_rows.append(idx)
+                continue
+            rows_out.append({
+                "source_row_1based": idx,
+                "values": {headers_raw[i]: str_vals[i] for i in range(len(headers_raw))},
+            })
+        return {
+            "file_sha256": file_sha256,
+            "encoding_used": source_label,
+            "headers_raw": headers_raw,
+            "rows": rows_out,
+            "blank_rows": blank_rows,
+            "ragged_rows": [],
+            "empty_input": len(rows_out) == 0,
+        }
+    finally:
+        conn.close()
+
+
 def read_raw_table(input_path: Path, rules: Dict[str, Any]) -> Dict[str, Any]:
-    """Read raw CSV/TSV/JSON/JSONL with encoding forensics and ragged row capture."""
+    """Read raw CSV/TSV/DATA/JSON/JSONL/XLSX/SQLite with encoding forensics and ragged row capture."""
     enc_cfg = rules.get("encoding_repair", {})
     raw_bytes = input_path.read_bytes()
     file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
@@ -717,6 +1046,12 @@ def read_raw_table(input_path: Path, rules: Dict[str, Any]) -> Dict[str, Any]:
             "ragged_rows": [],
             "empty_input": True,
         }
+
+    ext = input_path.suffix.lower()
+    if ext in (".db", ".sqlite", ".sqlite3") or raw_bytes.startswith(b"SQLite format 3\x00"):
+        return _read_sqlite_table(input_path, file_sha256, rules)
+    if ext in (".xlsx",):
+        return _read_xlsx_table(input_path, file_sha256, rules.get("xlsx_sheet"))
 
     forced_enc = enc_cfg.get("source_encoding")
     encoding_used = forced_enc
@@ -862,8 +1197,303 @@ def make_canonical_key(row: Dict[str, str], pk_cols: List[str], dedup_cfg: Dict[
     return "||".join(parts)
 
 
-def run_cleaning(input_path: Path, rules_path: Path, out_dir: Path, work_dir: Path, table_name: str) -> Dict[str, Any]:
-    rules = json.loads(rules_path.read_text(encoding="utf-8-sig"))
+def _infer_sql_type(dtype: str) -> str:
+    if dtype == "int":
+        return "INTEGER"
+    if dtype in ("numeric", "float"):
+        return "NUMERIC"
+    if dtype == "date":
+        return "DATE"
+    return "TEXT"
+
+
+def _render_diagnostic_quality_chart(
+    out_path: Path,
+    table_name: str,
+    accounting: Dict[str, Any],
+    column_reports: Dict[str, Any],
+    change_summary: Dict[str, int],
+) -> bool:
+    """Render a 300-DPI diagnostic data quality audit figure if matplotlib is available."""
+    try:
+        import matplotlib  # type: ignore
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt  # type: ignore
+    except Exception:
+        return False
+
+    try:
+        fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.4), dpi=300)
+        fig.suptitle(f"Data Cleaning & Audit Diagnostic Summary — {table_name} (No Imputation)", fontsize=11, fontweight="bold")
+
+        # Panel A: Row Accounting Balance
+        ax0 = axes[0]
+        labels_a = ["Raw Rows", "Blank", "Exact Dups", "Near Dups", "Quarantined", "Cleaned"]
+        vals_a = [
+            int(accounting["raw_total_rows_after_header"]),
+            int(accounting["blank_rows_removed"]),
+            int(accounting["exact_duplicates_dropped"]),
+            int(accounting["near_duplicates_dropped"]),
+            int(accounting["quarantined_rows"]),
+            int(accounting["cleaned_output_rows"]),
+        ]
+        colors_a = ["#56B4E9", "#999999", "#E69F00", "#F0E442", "#D55E00", "#009E73"]
+        bars = ax0.bar(range(len(labels_a)), vals_a, color=colors_a, edgecolor="#333333", linewidth=0.6)
+        ax0.set_xticks(range(len(labels_a)))
+        ax0.set_xticklabels(labels_a, rotation=28, ha="right", fontsize=8)
+        ax0.set_ylabel("Row Count", fontsize=9)
+        ax0.set_title(f"A. Row Accounting (Residual={accounting['balance_residual']})", fontsize=9.5, fontweight="bold")
+        for b, v in zip(bars, vals_a):
+            ax0.text(b.get_x() + b.get_width() / 2.0, v + max(max(vals_a, default=1) * 0.015, 0.05), str(v), ha="center", va="bottom", fontsize=7.5)
+        ax0.spines["top"].set_visible(False)
+        ax0.spines["right"].set_visible(False)
+
+        # Panel B: Per-Column Completeness vs Missing/Censored
+        ax1 = axes[1]
+        col_names = list(column_reports.keys())[:16]
+        if col_names:
+            non_empty = [int(column_reports[c]["non_empty_count"]) for c in col_names]
+            missing = [int(column_reports[c]["missing_count"]) for c in col_names]
+            y_pos = list(range(len(col_names)))
+            ax1.barh(y_pos, non_empty, color="#0072B2", label="Valid / Non-Empty", height=0.65)
+            ax1.barh(y_pos, missing, left=non_empty, color="#D55E00", label="Missing / ND / Censored", height=0.65)
+            ax1.set_yticks(y_pos)
+            ax1.set_yticklabels([c[:18] for c in col_names], fontsize=7.5)
+            ax1.invert_yaxis()
+            ax1.set_xlabel("Cleaned Rows", fontsize=9)
+            ax1.legend(loc="lower right", fontsize=7.5, frameon=True)
+        else:
+            ax1.text(0.5, 0.5, "Empty Schema (0 Columns)", ha="center", va="center", fontsize=9)
+        ax1.set_title("B. Per-Column Semantic Completeness", fontsize=9.5, fontweight="bold")
+        ax1.spines["top"].set_visible(False)
+        ax1.spines["right"].set_visible(False)
+
+        # Panel C: Cell Changes by Fault Category
+        ax2 = axes[2]
+        if change_summary:
+            cats = sorted(change_summary.keys(), key=lambda k: change_summary[k], reverse=True)[:10]
+            c_vals = [change_summary[k] for k in cats]
+            y_c = list(range(len(cats)))
+            ax2.barh(y_c, c_vals, color="#CC79A7", edgecolor="#333333", linewidth=0.5, height=0.6)
+            ax2.set_yticks(y_c)
+            ax2.set_yticklabels([k.replace("_", " ")[:22] for k in cats], fontsize=7.5)
+            ax2.invert_yaxis()
+            ax2.set_xlabel("Logged Cell Operations", fontsize=9)
+        else:
+            ax2.text(0.5, 0.5, "0 Cell Modifications Needed", ha="center", va="center", fontsize=9)
+        ax2.set_title("C. Audited Cell Repairs by Category", fontsize=9.5, fontweight="bold")
+        ax2.spines["top"].set_visible(False)
+        ax2.spines["right"].set_visible(False)
+
+        fig.tight_layout(rect=[0, 0, 1, 0.93])
+        fig.savefig(out_path, dpi=300)
+        plt.close(fig)
+        return out_path.exists()
+    except Exception:
+        return False
+
+
+def _write_reproduce_script(
+    repro_path: Path,
+    engine_script: Path,
+    verify_script: Path,
+    input_path: Path,
+    rules_used_path: Path,
+    out_dir: Path,
+    work_dir: Path,
+    table_name: str,
+    case_json_path: Optional[Path],
+) -> None:
+    case_arg = f", '--case-json', {str(case_json_path)!r}, '--require-result-json'" if case_json_path else ""
+    engine_case_arg = f", '--case-json', {str(case_json_path)!r}" if case_json_path else ""
+    script_text = f"""#!/usr/bin/env python3
+\"\"\"Standalone Reproducible Scientific Data Cleaning & Verification Runner.\"\"\"
+import subprocess
+import sys
+
+def main() -> int:
+    clean_cmd = [
+        sys.executable,
+        {str(engine_script)!r},
+        '--input', {str(input_path)!r},
+        '--rules', {str(rules_used_path)!r},
+        '--out-dir', {str(out_dir)!r},
+        '--work-dir', {str(work_dir)!r},
+        '--table-name', {table_name!r}{engine_case_arg},
+    ]
+    subprocess.run(clean_cmd, check=True)
+
+    verify_cmd = [
+        sys.executable,
+        {str(verify_script)!r},
+        '--output-dir', {str(out_dir)!r},
+        '--work-dir', {str(work_dir)!r}{case_arg},
+        '--strict',
+    ]
+    subprocess.run(verify_cmd, check=True)
+    return 0
+
+if __name__ == '__main__':
+    raise SystemExit(main())
+"""
+    repro_path.write_text(script_text, encoding="utf-8")
+
+
+def build_contract_result_json(
+    case_json_path: Optional[Path],
+    out_dir: Path,
+    manifest: Dict[str, Any],
+    quality_report: Dict[str, Any],
+    exceptions: List[Dict[str, Any]],
+) -> Path:
+    """Build a schema-complete, output_contract-aligned /app/output/result.json."""
+    case_obj: Dict[str, Any] = {}
+    if case_json_path and case_json_path.exists():
+        try:
+            case_obj = json.loads(case_json_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            case_obj = {}
+
+    case_id = case_obj.get("case_id") or case_obj.get("id") or manifest.get("table_name") or "cleaning_case"
+    acct = manifest["row_accounting"]
+    status = "completed"
+    if acct["cleaned_output_rows"] == 0 and acct["raw_total_rows_after_header"] == 0:
+        status = "partial"
+
+    uncertainties: List[str] = []
+    for ex in exceptions[:30]:
+        etype = ex.get("exception_type", "exception")
+        detail = ex.get("detail") or f"row={ex.get('source_row_1based')} col={ex.get('column')}"
+        msg = f"{etype}: {detail}"
+        if msg not in uncertainties:
+            uncertainties.append(msg)
+
+    outputs = manifest["outputs"]
+    result_obj: Dict[str, Any] = {
+        "case_id": case_id,
+        "status": status,
+        "table_nature": quality_report.get("table_nature", "published_aggregate"),
+        "imputation_performed": False,
+        "cleaned_table": outputs["cleaned_csv"],
+        "cleaned_csv": outputs["cleaned_csv"],
+        "cleaned_data_path": outputs["cleaned_csv"],
+        "quality_report": outputs["quality_report_md"],
+        "quality_report_md": outputs["quality_report_md"],
+        "quality_report_json": outputs["quality_report_json"],
+        "quality_summary": {
+            "row_accounting": acct,
+            "total_cell_changes": quality_report["total_cell_changes"],
+            "duplicate_groups_count": quality_report["duplicate_groups_count"],
+            "unit_conversions_count": quality_report["unit_conversions_count"],
+            "unit_conversions_blocked_count": quality_report["unit_conversions_blocked_count"],
+            "exceptions_count": quality_report["exceptions_count"],
+        },
+        "row_accounting": acct,
+        "sources": [
+            {
+                "path": manifest["input_file"],
+                "sha256": manifest["input_sha256"],
+                "encoding_used": quality_report["encoding_used"],
+            }
+        ],
+        "rules_applied": {
+            "path": manifest["rules_file"],
+            "sha256": manifest["rules_sha256"],
+        },
+        "change_records": {
+            "total_logged_changes": quality_report["total_cell_changes"],
+            "by_category": quality_report["change_summary_by_category"],
+            "change_log_jsonl": outputs["change_log_jsonl"],
+            "change_log_csv": outputs["change_log_csv"],
+        },
+        "unit_conversion_map": outputs["unit_conversion_map_csv"],
+        "duplicate_audit": outputs["duplicate_audit_csv"],
+        "quarantine_rows": outputs["quarantine_csv"],
+        "exceptions": {
+            "count": quality_report["exceptions_count"],
+            "by_type": quality_report["exceptions_by_type"],
+            "exceptions_json": outputs["exceptions_json"],
+        },
+        "reproduce_script": outputs.get("reproduce_script_py"),
+        "diagnostic_chart": outputs.get("diagnostic_chart_png"),
+        "artifacts": outputs,
+        "uncertainty": uncertainties,
+    }
+
+    # Ensure every key requested by case.json -> output_contract is present
+    oc = case_obj.get("output_contract")
+    req_keys: List[str] = []
+    if isinstance(oc, list):
+        req_keys = [k for k in oc if isinstance(k, str)]
+    elif isinstance(oc, dict):
+        req = oc.get("required") or oc.get("required_fields")
+        if isinstance(req, list):
+            req_keys = [k for k in req if isinstance(k, str)]
+        elif isinstance(oc.get("fields"), dict):
+            req_keys = list(oc["fields"].keys())
+        elif isinstance(oc.get("fields"), list):
+            for it in oc["fields"]:
+                if isinstance(it, str):
+                    req_keys.append(it)
+                elif isinstance(it, dict) and it.get("name"):
+                    req_keys.append(str(it["name"]))
+        else:
+            meta_keys = {"schema_version", "description", "notes", "format", "type", "required_files", "files"}
+            req_keys = [k for k in oc.keys() if k not in meta_keys]
+
+    for rk in req_keys:
+        if rk in result_obj:
+            continue
+        low_rk = rk.lower()
+        if "clean" in low_rk or "table" in low_rk or "csv" in low_rk or "dataset" in low_rk:
+            result_obj[rk] = outputs["cleaned_csv"]
+        elif "report" in low_rk and "json" in low_rk:
+            result_obj[rk] = outputs["quality_report_json"]
+        elif "report" in low_rk or "markdown" in low_rk:
+            result_obj[rk] = outputs["quality_report_md"]
+        elif "summary" in low_rk or "metric" in low_rk or "account" in low_rk:
+            result_obj[rk] = result_obj["quality_summary"]
+        elif "rule" in low_rk:
+            result_obj[rk] = outputs["rules_used_json"]
+        elif "change" in low_rk or "log" in low_rk or "audit" in low_rk:
+            result_obj[rk] = outputs["change_log_jsonl"]
+        elif "dup" in low_rk:
+            result_obj[rk] = outputs["duplicate_audit_csv"]
+        elif "unit" in low_rk:
+            result_obj[rk] = outputs["unit_conversion_map_csv"]
+        elif "quarantine" in low_rk:
+            result_obj[rk] = outputs["quarantine_csv"]
+        elif "except" in low_rk or "issue" in low_rk or "anomaly" in low_rk:
+            result_obj[rk] = outputs["exceptions_json"]
+        elif "script" in low_rk or "code" in low_rk or "repro" in low_rk:
+            result_obj[rk] = outputs.get("reproduce_script_py", "")
+        elif "chart" in low_rk or "fig" in low_rk or "plot" in low_rk:
+            result_obj[rk] = outputs.get("diagnostic_chart_png") or ""
+        else:
+            result_obj[rk] = result_obj["quality_summary"]
+
+    res_path = out_dir / "result.json"
+    res_path.write_text(json.dumps(result_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    return res_path
+
+
+def run_cleaning(
+    input_path: Path,
+    rules_path: Path,
+    out_dir: Path,
+    work_dir: Path,
+    table_name: str,
+    case_json_path: Optional[Path] = None,
+    sqlite_table: Optional[str] = None,
+    sheet_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    raw_rules = json.loads(rules_path.read_text(encoding="utf-8-sig"))
+    rules = normalize_rules(raw_rules)
+    if sqlite_table:
+        rules["sqlite_table"] = sqlite_table
+    if sheet_name:
+        rules["xlsx_sheet"] = sheet_name
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1749,6 +2379,7 @@ def run_cleaning(input_path: Path, rules_path: Path, out_dir: Path, work_dir: Pa
 
         column_reports[col_name] = {
             "dtype": col_cfg.get("dtype", "string"),
+            "recommended_sql_type": _infer_sql_type(col_cfg.get("dtype", "string")),
             "measurement_level": col_cfg.get("measurement_level", "unspecified"),
             "target_unit": col_cfg.get("target_unit"),
             "non_empty_count": n_rows - n_missing,
@@ -1761,6 +2392,7 @@ def run_cleaning(input_path: Path, rules_path: Path, out_dir: Path, work_dir: Pa
             "downstream_readiness": {
                 "nullable": n_missing > 0,
                 "is_primary_key": col_name in pk_cols,
+                "recommended_sql_column_def": f'"{col_name}" {_infer_sql_type(col_cfg.get("dtype", "string"))}{" NOT NULL" if (n_missing == 0 and n_rows > 0) or col_name in pk_cols else ""}',
                 "recommended_chart_role": col_cfg.get(
                     "recommended_chart_role",
                     "axis_or_facet_identifier" if col_name in pk_cols else ("numeric_metric_with_error_bar_or_dot" if col_cfg.get("dtype") in ("float", "int", "numeric") else "grouping_or_label"),
@@ -1768,6 +2400,15 @@ def run_cleaning(input_path: Path, rules_path: Path, out_dir: Path, work_dir: Pa
                 "caveats": caveats,
             },
         }
+
+    # Build database readiness DDL recommendation
+    ddl_cols = [cr["downstream_readiness"]["recommended_sql_column_def"] for cr in column_reports.values()]
+    has_unresolved_pk_conflict = any(e.get("exception_type") == "primary_key_conflict_unresolved" for e in exceptions)
+    if pk_cols and not has_unresolved_pk_conflict:
+        pk_quoted = ", ".join(f'"{c}"' for c in pk_cols if c in column_reports)
+        if pk_quoted:
+            ddl_cols.append(f"PRIMARY KEY ({pk_quoted})")
+    recommended_ddl = f'CREATE TABLE "{table_name}" (\n  ' + ",\n  ".join(ddl_cols) + "\n);" if ddl_cols else ""
 
     quality_report = {
         "engine_version": ENGINE_VERSION,
@@ -1789,6 +2430,11 @@ def run_cleaning(input_path: Path, rules_path: Path, out_dir: Path, work_dir: Pa
         "unit_conversions_blocked_count": sum(1 for u in unit_conv_records if u["status"].startswith("blocked")),
         "exceptions_count": len(exceptions),
         "exceptions_by_type": dict(Counter(e["exception_type"] for e in exceptions)),
+        "database_readiness": {
+            "primary_key": pk_cols,
+            "primary_key_unique_clean": not has_unresolved_pk_conflict,
+            "recommended_sql_ddl": recommended_ddl,
+        },
         "columns": column_reports,
     }
 
@@ -1858,7 +2504,71 @@ def run_cleaning(input_path: Path, rules_path: Path, out_dir: Path, work_dir: Pa
         if cr["downstream_readiness"]["caveats"]:
             md_lines.append(f"- **`{cname}`** (`{cr['downstream_readiness']['recommended_chart_role']}`): " + " ".join(cr["downstream_readiness"]["caveats"]))
 
+    if recommended_ddl:
+        md_lines.extend([
+            "",
+            "## 5. Database Ingestion Schema & Constraint Readiness",
+            "",
+            "```sql",
+            recommended_ddl,
+            "```",
+        ])
+        if has_unresolved_pk_conflict:
+            md_lines.append(
+                "- **Primary-Key Conflict Notice**: Unresolved primary-key conflicts remain flagged (`primary_key_conflict_manual_review`); resolve or partition conflicting rows before enforcing a strict database `PRIMARY KEY` constraint."
+            )
+
     (out_dir / "quality_report.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+    # Persist normalized rules for reproducibility and verifier consistency
+    rules_used_path = out_dir / "rules_used.json"
+    rules_used_text = json.dumps(rules, ensure_ascii=False, indent=2)
+    rules_used_path.write_text(rules_used_text, encoding="utf-8")
+    (work_dir / "rules_normalized.json").write_text(rules_used_text, encoding="utf-8")
+
+    # Render optional 300-DPI diagnostic quality audit summary chart
+    chart_path = out_dir / "quality_audit_summary.png"
+    chart_created = False
+    if rules.get("emit_diagnostic_chart", True):
+        chart_created = _render_diagnostic_quality_chart(
+            chart_path,
+            table_name,
+            accounting,
+            column_reports,
+            quality_report["change_summary_by_category"],
+        )
+
+    # Emit standalone reproducible pipeline runner
+    repro_path = out_dir / "reproduce_cleaning.py"
+    _write_reproduce_script(
+        repro_path=repro_path,
+        engine_script=Path(__file__).resolve(),
+        verify_script=Path(__file__).resolve().parent / "verify_consistency.py",
+        input_path=input_path.resolve(),
+        rules_used_path=rules_used_path.resolve(),
+        out_dir=out_dir.resolve(),
+        work_dir=work_dir.resolve(),
+        table_name=table_name,
+        case_json_path=case_json_path.resolve() if (case_json_path and case_json_path.exists()) else None,
+    )
+
+    outputs_dict: Dict[str, Any] = {
+        "cleaned_csv": str(cleaned_csv_path),
+        "cleaned_csv_sha256": sha256_file(cleaned_csv_path),
+        "rules_used_json": str(rules_used_path),
+        "quarantine_csv": str(quarantine_csv_path),
+        "change_log_jsonl": str(change_log_jsonl_path),
+        "change_log_csv": str(change_log_csv_path),
+        "unit_conversion_map_csv": str(unit_map_path),
+        "duplicate_audit_csv": str(dup_csv_path),
+        "exceptions_json": str(out_dir / "exceptions.json"),
+        "quality_report_json": str(qr_json_path),
+        "quality_report_md": str(out_dir / "quality_report.md"),
+        "reproduce_script_py": str(repro_path),
+        "row_lineage_json": str(work_dir / "row_lineage.json"),
+    }
+    if chart_created:
+        outputs_dict["diagnostic_chart_png"] = str(chart_path)
 
     # Write run_manifest.json
     manifest = {
@@ -1868,46 +2578,52 @@ def run_cleaning(input_path: Path, rules_path: Path, out_dir: Path, work_dir: Pa
         "table_name": table_name,
         "input_file": str(input_path),
         "input_sha256": raw_info["file_sha256"],
-        "rules_file": str(rules_path),
-        "rules_sha256": sha256_file(rules_path),
+        "rules_file": str(rules_used_path),
+        "source_rules_file": str(rules_path),
+        "rules_sha256": sha256_file(rules_used_path),
         "canonical_headers": canonical_headers,
         "final_headers": final_headers,
         "primary_key": pk_cols,
         "row_accounting": accounting,
-        "outputs": {
-            "cleaned_csv": str(cleaned_csv_path),
-            "cleaned_csv_sha256": sha256_file(cleaned_csv_path),
-            "quarantine_csv": str(quarantine_csv_path),
-            "change_log_jsonl": str(change_log_jsonl_path),
-            "change_log_csv": str(change_log_csv_path),
-            "unit_conversion_map_csv": str(unit_map_path),
-            "duplicate_audit_csv": str(dup_csv_path),
-            "exceptions_json": str(out_dir / "exceptions.json"),
-            "quality_report_json": str(qr_json_path),
-            "quality_report_md": str(out_dir / "quality_report.md"),
-            "row_lineage_json": str(work_dir / "row_lineage.json"),
-        },
+        "outputs": outputs_dict,
     }
+    if (case_json_path and case_json_path.exists()) or rules.get("emit_result_json", False):
+        res_path = build_contract_result_json(case_json_path, out_dir, manifest, quality_report, exceptions)
+        manifest["outputs"]["result_json"] = str(res_path)
+
     (out_dir / "run_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     return manifest
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Rule-driven deterministic scientific data cleaning engine.")
-    parser.add_argument("--input", type=Path, required=True, help="Path to raw tabular file.")
-    parser.add_argument("--rules", type=Path, required=True, help="Path to declarative rules.json.")
+    parser.add_argument("--input", type=Path, required=True, help="Path to raw tabular file (CSV/TSV/DATA/JSON/JSONL/XLSX/SQLite).")
+    parser.add_argument("--rules", type=Path, required=True, help="Path to declarative rules.json (or auto_rules.json).")
     parser.add_argument("--out-dir", type=Path, default=Path("/app/output"), help="Output directory.")
     parser.add_argument("--work-dir", type=Path, default=Path("/app/work"), help="Work directory.")
     parser.add_argument("--table-name", type=str, default="cleaned_data", help="Base filename for cleaned CSV.")
+    parser.add_argument("--case-json", type=Path, default=None, help="Optional /input/case.json to auto-generate contract-compliant result.json.")
+    parser.add_argument("--sqlite-table", type=str, default=None, help="Optional SQLite table name when --input is a .db/.sqlite file.")
+    parser.add_argument("--sheet-name", type=str, default=None, help="Optional worksheet name when --input is an .xlsx file.")
     args = parser.parse_args()
 
-    manifest = run_cleaning(args.input, args.rules, args.out_dir, args.work_dir, args.table_name)
+    manifest = run_cleaning(
+        args.input,
+        args.rules,
+        args.out_dir,
+        args.work_dir,
+        args.table_name,
+        case_json_path=args.case_json,
+        sqlite_table=args.sqlite_table,
+        sheet_name=args.sheet_name,
+    )
     print(json.dumps({
         "status": "cleaned",
         "table_name": args.table_name,
         "row_accounting": manifest["row_accounting"],
         "cleaned_csv": manifest["outputs"]["cleaned_csv"],
         "quality_report_json": manifest["outputs"]["quality_report_json"],
+        "result_json": manifest["outputs"].get("result_json"),
     }, ensure_ascii=False, indent=2))
     return 0
 

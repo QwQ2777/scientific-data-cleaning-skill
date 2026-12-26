@@ -21,7 +21,7 @@
 本 Skill 入口为 [SKILL.md](./SKILL.md)，配套 5 个纯 Python 3 标准库脚本、3 份可复用模板、1 份领域规则参考文档和 1 组脱敏合成最小示例（全部为 UTF-8 文本，无二进制文件、无软链接、无凭证信息）：
 
 - **`SKILL.md`**：面向评测容器与 Agent 执行预算（64 请求 / 900s）设计的 6 阶段操作手册，内置科研完整性红线（只读输入快照、严禁盲目插补与总体统计推断、严禁依赖不存在的 `quality-gold.md`、支持源 PDF 核查、尽早落盘诚实交付物）。
-- **`scripts/inspect_case.py`（Phase 0–1 取证勘察器）**：遍历 `/input/`，生成不可变原始快照并记录 SHA-256，解析 `case.json` 与 `output_contract`，自动诊断 BOM、编码、Mojibake、NUL/控制/零宽/全角字符、分隔符、前置说明行、破损行、表头异常及可疑缺失/删失/脚注/内联单位模式（XLSX 亦内置纯标准库 XML 兜底解析）。
+- **`scripts/inspect_case.py`（Phase 0–1 取证勘察器与 `auto_rules.json` 合成器）**：遍历 `/input/`，生成不可变原始快照并记录 SHA-256，解析 `case.json` 与 `output_contract`，自动诊断 CSV/TSV/DATA/JSON/JSONL/XLSX 及只读 SQLite（`?mode=ro`）的 BOM、编码、Mojibake、NUL/控制/零宽/全角字符、分隔符、前置说明行、破损行、表头异常及可疑缺失/删失/脚注/内联单位模式（XLSX 与 SQLite 均内置纯标准库解析），并融合数据字典自动生成 `/app/work/auto_rules.json`（默认锁死 `imputation_policy: "forbid"`）。
 - **`scripts/pdf_table_helper.py`（原论文 PDF 核查助手）**：自动探测容器内可用工具（`pdftotext`/`pdftoppm`/`pdfplumber`/`pypdf`/`fitz`），按页提取保留列对齐的文本片段并支持渲染目标页面 PNG，用于核对原始论文表格中的损坏单元格与脚注，避免凭空猜测。
 - **`scripts/cleaning_engine.py`（Phase 2–3 声明式确定性清洗引擎）**：
   - 读取由 Agent 根据数据字典、逐指标单位/QC 规则与清洗工单编写的 `rules.json`。
@@ -30,7 +30,7 @@
   - 区分 `true_zero`、`not_detected`、`below_lod`、`below_loq`、`censored_lt/gt`、`missing_entry`、`not_applicable`、`invalid_sentinel` 与 `unparseable`，通过 `<col>__status` / `<col>__qualifier` / `<col>__footnote` 无损保留语义。
   - 基于真实复合主键区分完全重复（`exact_duplicate`）、规范化近似重复（`normalized_duplicate`）、超集重复（`superset_duplicate`）与主键冲突（`conflicting_duplicate`），默认冲突策略 `keep_all_flagged` 绝不静默删行。
   - 执行单列物理界限与汇总表跨列不变量校验（`min <= mean <= max`、`sd >= 0`、百分比之和、`SE ≈ SD/√n` 诊断），默认 `flag_only` 保留已发表数值并附详细 QC 标记。
-  - 同步生成单元格级 `change_log.jsonl` / `change_log.csv`、`duplicate_audit.csv`、`quarantine_rows.csv`、`exceptions.json`、`run_manifest.json`、行谱系 `row_lineage.json` 以及含**下游统计假设与图表选择就绪性提示**的程序化质量报告 `quality_report.{json,md}`。
+  - 同步生成单元格级 `change_log.jsonl` / `change_log.csv`、`duplicate_audit.csv`、`quarantine_rows.csv`、`exceptions.json`、`rules_used.json`、独立复跑脚本 `reproduce_cleaning.py`、300 DPI 质量审计诊断图 `quality_audit_summary.png`（当环境具备 `matplotlib` 时自动输出）、`run_manifest.json`、行谱系 `row_lineage.json`、契约对齐的 `result.json`（`--case-json`）以及含**数据库入库 DDL 约束建议与下游统计/图表选择就绪性提示**的程序化质量报告 `quality_report.{json,md}`。
 - **`scripts/verify_consistency.py`（Phase 4 独立一致性审计器）**：脱离内存状态，直接重读磁盘上最终保存的产出文件，强制校验 **8 条硬不变量**：
   - **I1 行账平恒等式**：`raw_rows - blank_rows - dropped_dups - quarantined_rows == cleaned_rows`（残差必须为 `0`）。
   - **I2 逐列缺失数/缺失率完全一致**：核对 CSV 实际空值数与质量报告逐列数字 100% 吻合。
@@ -79,10 +79,11 @@ python3 "${SKILL_DIR}/scripts/verify_consistency.py" --output-dir /app/output --
 
 ### 2. 离线合成与对抗性边界测试实测结果（Python 3.12.16）
 
-执行 `python3 scripts/run_self_test.py` 全部 **5 大测试组**一次性通过（`ALL_PASSED`）：
+执行 `python3 scripts/run_self_test.py` 全部 **6 大测试组**一次性通过（`ALL_PASSED`）：
 
 1. **综合合成汇总表端到端验证（`synthetic_walkthrough`）**：12 行含 Mojibake 单位、全角数字、脚注、Unicode 负号、真值 `0`、`ND`、`<0.05`、`-999` 哨兵、跨量纲 `mmol/L`、负 SD、最小>均值、精确/近似/冲突重复、不同批次伪重复及破损行的脏表，清洗后输出 9 行、去重 2 行、隔离 1 行（残差 `0`），记录 30 条单元格级变更与 5 条异常，**8/8 一致性不变量全部 PASS**。
 2. **空文件与全空列稳定性（`empty_and_all_null`）**：0 字节空表与全缺失列零崩溃，准确输出 `empty_input_table` 与 `all_null: true`（`missing_rate: 1.0`）。
 3. **非 UTF-8 编码与仿射温标可逆性（`encoding_bom_gbk_sci_temp`）**：GB18030 中文表头、Unicode 科学计数法（`1.5×10^-3`）及 `25 °C -> 298.15 K`、`68 °F -> 293.15 K` 转换 100% 精确并通过反向回环校验。
 4. **禁插补红线与篡改检测（`imputation_guard_and_tamper_detection`）**：引擎成功拒绝未授权的 `imputation_policy: "mean"`；人为向清洗 CSV 偷偷写入 1 个未登记插补值后，`verify_consistency.py` 同时触发 `I2`、`I3`、`I4` 三重告警并精准拦截（`FAIL`）。
 5. **歧义日期保护、去重策略与契约校验（`dates_dedup_policies_and_contract`）**：全列歧义日期 `03/04/2024` 拒绝猜测并标记 `ambiguous_date_format`；含 `15/03/2024` 的列自动推断 DMY 并转 ISO-8601；验证超集去重、规则裁决去重及 `result.json` vs `case.json` `output_contract` 校验全通过。
+6. **只读 SQLite / 纯标准库 XLSX、`auto_rules.json` 字典融合、规则别名容错与自动契约交付（`sqlite_xlsx_autorules_aliases_and_auto_contract`）**：覆盖只读 `.sqlite` 数据库与字典联合自动合成 `auto_rules.json`、`--case-json` 自动构建完整 `result.json` + `reproduce_cleaning.py` + SQL DDL 就绪性输出，以及无第三方依赖的 `.xlsx` 解析与字段别名归一化，8/8 不变量全通过。

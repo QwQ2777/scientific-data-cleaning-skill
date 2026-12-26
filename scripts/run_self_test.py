@@ -290,6 +290,141 @@ def test_5_dates_dedup_policies_and_contract(tmp: Path) -> Dict[str, Any]:
     return {"test": "dates_dedup_policies_and_contract", "status": "PASS"}
 
 
+def _write_minimal_xlsx_stdlib(xlsx_path: Path, rows: List[List[str]]) -> None:
+    import zipfile
+
+    def col_letter(i: int) -> str:
+        return chr(ord("A") + i)
+
+    row_xml_parts = []
+    for r_idx, row in enumerate(rows, start=1):
+        cells = []
+        for c_idx, val in enumerate(row):
+            esc = (
+                str(val)
+                .replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+            )
+            ref = f"{col_letter(c_idx)}{r_idx}"
+            cells.append(f'<c r="{ref}" t="inlineStr"><is><t>{esc}</t></is></c>')
+        row_xml_parts.append(f'<row r="{r_idx}">{"".join(cells)}</row>')
+
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<sheetData>{"".join(row_xml_parts)}</sheetData></worksheet>'
+    )
+    wb_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<sheets><sheet name="SummaryTable" sheetId="1" r:id="rId1" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets></workbook>'
+    )
+    with zipfile.ZipFile(xlsx_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/workbook.xml", wb_xml)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+
+
+def test_6_sqlite_xlsx_autorules_and_auto_contract(tmp: Path) -> Dict[str, Any]:
+    import sqlite3
+
+    # 6a: Read-only SQLite + JSON dictionary -> inspect_case auto_rules.json -> run_cleaning --case-json
+    in_dir = tmp / "t6_in"
+    work = tmp / "t6_work"
+    out = tmp / "t6_out"
+    in_dir.mkdir(parents=True)
+
+    db_path = in_dir / "aggregate_study.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE metadata_notes (k TEXT, v TEXT)")
+    conn.execute("INSERT INTO metadata_notes VALUES ('source', 'Table 2')")
+    conn.execute(
+        "CREATE TABLE cohort_summary (study_id TEXT, arm TEXT, sample_n TEXT, conc_val TEXT, conc_unit TEXT, PRIMARY KEY (study_id, arm))"
+    )
+    conn.executemany(
+        "INSERT INTO cohort_summary VALUES (?, ?, ?, ?, ?)",
+        [
+            ("ST01", "Control", "30", "1500*", "ug/L"),
+            ("st01", " control ", "30", "1.5", "mg/L"),
+            ("ST01", "Treated", "28", "<0.02", "mg/L"),
+            ("ST02", "Control", "25", "-999", "mg/L"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    dict_json = {
+        "primary_keys": ["study_id", "arm"],
+        "fields": [
+            {"name": "study_id", "type": "id"},
+            {"name": "arm", "type": "categorical"},
+            {"name": "sample_n", "type": "integer", "min": 1},
+            {"name": "conc_val", "type": "double", "unit_col": "conc_unit", "standard_unit": "mg/L", "decimals": 3, "sentinels": ["-999"], "non_negative": True},
+            {"name": "conc_unit", "type": "str"},
+        ],
+    }
+    (in_dir / "data_dictionary.json").write_text(json.dumps(dict_json), encoding="utf-8")
+    case_json = in_dir / "case.json"
+    case_json.write_text(
+        json.dumps({
+            "case_id": "sqlite-agg-06",
+            "output_contract": {"required_fields": ["case_id", "status", "cleaned_dataset_path", "audit_report_md", "reproducible_code"]},
+        }),
+        encoding="utf-8",
+    )
+
+    insp = inspect_case(in_dir, work, case_json, snapshot=True)
+    assert_eq(insp["primary_tabular_input"], "aggregate_study.sqlite", "primary sqlite detected")
+    auto_rules_p = Path(insp["auto_rules_path"])
+    assert auto_rules_p.exists(), "auto_rules.json created"
+
+    manifest = run_cleaning(db_path, auto_rules_p, out, work, "cleaned_sqlite", case_json_path=case_json)
+    assert_eq(manifest["row_accounting"]["cleaned_output_rows"], 3, "normalized sqlite dup collapsed to 3 rows")
+    assert (out / "reproduce_cleaning.py").exists(), "reproduce_cleaning.py emitted"
+    assert (out / "result.json").exists(), "result.json auto-built"
+
+    ver = verify_all(out, work, case_json, require_result_json=True, regenerate_report=False)
+    assert_eq(ver["overall_status"], "PASS", f"sqlite auto_rules verify: {ver}")
+
+    # 6b: Pure-stdlib XLSX + forgiving rule schema aliases
+    xlsx_p = tmp / "dirty_sheet.xlsx"
+    _write_minimal_xlsx_stdlib(
+        xlsx_p,
+        [
+            ["ID_Code", "Dose_Mass", "Mass_Unit"],
+            ["P1", "500", "ug"],
+            ["P2", "0", "mg"],
+            ["P3", "ND", "mg"],
+        ],
+    )
+    alias_rules_p = tmp / "alias_rules.json"
+    alias_rules_p.write_text(
+        json.dumps({
+            "header_map": {"ID_Code": "id_code", "Dose_Mass": "dose_mass", "Mass_Unit": "mass_unit"},
+            "key_columns": "id_code",
+            "fields": [
+                {"name": "id_code", "data_type": "id"},
+                {"name": "dose_mass", "type": "number", "unit_col": "mass_unit", "to_unit": "mg", "round_digits": 3, "min": 0},
+                {"name": "mass_unit", "type": "str"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    out_x = tmp / "t6_xlsx_out"
+    work_x = tmp / "t6_xlsx_work"
+    m_x = run_cleaning(xlsx_p, alias_rules_p, out_x, work_x, "cleaned_xlsx")
+    assert_eq(m_x["row_accounting"]["cleaned_output_rows"], 3, "xlsx 3 rows")
+    with (out_x / "cleaned_xlsx.csv").open("r", encoding="utf-8", newline="") as f:
+        x_rows = {r["id_code"]: r for r in csv.DictReader(f)}
+    assert_eq(x_rows["P1"]["dose_mass"], "0.500", "500 ug -> 0.500 mg")
+    assert_eq(x_rows["P2"]["dose_mass"], "0.000", "true zero preserved")
+    assert_eq(x_rows["P3"]["dose_mass__status"], "not_detected", "ND status in xlsx")
+    ver_x = verify_all(out_x, work_x, None, require_result_json=False, regenerate_report=False)
+    assert_eq(ver_x["overall_status"], "PASS", f"xlsx verify: {ver_x}")
+    return {"test": "sqlite_xlsx_autorules_aliases_and_auto_contract", "status": "PASS"}
+
+
 def main() -> int:
     results: List[Dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="sci_clean_selftest_") as td:
@@ -300,6 +435,7 @@ def main() -> int:
             test_3_encoding_bom_gbk_sci_temp,
             test_4_imputation_guard_and_tamper_detection,
             test_5_dates_dedup_policies_and_contract,
+            test_6_sqlite_xlsx_autorules_and_auto_contract,
         ):
             results.append(fn(tmp))
 
